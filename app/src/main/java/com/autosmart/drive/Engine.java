@@ -1,0 +1,33 @@
+package com.autosmart.drive;
+import android.app.*;import android.content.*;import android.bluetooth.*;import android.media.*;import android.os.*;import android.speech.tts.*;import android.net.Uri;import java.util.*;import org.json.*;
+public class Engine extends Service {
+ static final String RUN="run"; final Handler h=new Handler(Looper.getMainLooper()); final Set<String> busy=new HashSet<>(); TextToSpeech tts; boolean ready=false; int notificationId=20; String lastMinute=""; BroadcastReceiver events;
+ public IBinder onBind(Intent i){return null;}
+ PendingIntent pi(Intent i,int id){return PendingIntent.getActivity(this,id,i,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);}
+ public void onCreate(){super.onCreate();NotificationManager n=getSystemService(NotificationManager.class);n.createNotificationChannel(new NotificationChannel("engine","Automation engine",NotificationManager.IMPORTANCE_LOW));n.createNotificationChannel(new NotificationChannel("actions","Routine actions",NotificationManager.IMPORTANCE_DEFAULT));
+ startForeground(1,new Notification.Builder(this,"engine").setSmallIcon(R.drawable.ic_app).setContentTitle("AutoSmart • Ready").setContentText("Monitoring your enabled routines").setOngoing(true).setContentIntent(pi(new Intent(this,MainActivity.class),1)).build());
+ tts=new TextToSpeech(this,s->{ready=s==TextToSpeech.SUCCESS;if(ready&&tts!=null){tts.setLanguage(Locale.getDefault());tts.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());}});
+ events=new BroadcastReceiver(){public void onReceive(Context c,Intent i){String a=i.getAction();if(BluetoothDevice.ACTION_ACL_CONNECTED.equals(a)||BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(a)){BluetoothDevice d=i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);if(d!=null)try{boolean connected=BluetoothDevice.ACTION_ACL_CONNECTED.equals(a);dispatch(connected?"Bluetooth connected":"Bluetooth disconnected",d.getAddress(),d.getName());}catch(SecurityException e){Store.log(Engine.this,"Bluetooth permission required");}}else if(Intent.ACTION_POWER_CONNECTED.equals(a))dispatch("Charger connected","","");else if(Intent.ACTION_POWER_DISCONNECTED.equals(a))dispatch("Charger disconnected","","");else if(Intent.ACTION_TIME_TICK.equals(a)||Intent.ACTION_TIME_CHANGED.equals(a))clock();}};
+ IntentFilter f=new IntentFilter();f.addAction(BluetoothDevice.ACTION_ACL_CONNECTED);f.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);f.addAction(Intent.ACTION_POWER_CONNECTED);f.addAction(Intent.ACTION_POWER_DISCONNECTED);f.addAction(Intent.ACTION_TIME_TICK);f.addAction(Intent.ACTION_TIME_CHANGED);if(Build.VERSION.SDK_INT>=33)registerReceiver(events,f,Context.RECEIVER_EXPORTED);else registerReceiver(events,f);
+ }
+ public int onStartCommand(Intent i,int flags,int id){if(i!=null&&i.hasExtra(RUN)){String key=i.getStringExtra(RUN);JSONArray a=Store.rules(this);for(int j=0;j<a.length();j++){JSONObject r=a.optJSONObject(j);if(r!=null&&key.equals(r.optString("id")))run(r);}}return START_STICKY;}
+ void clock(){String m=new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm",Locale.US).format(new Date());if(!m.equals(lastMinute)){lastMinute=m;dispatch("Daily time",m.substring(11),"");}}
+ void dispatch(String type,String value,String name){if(!Store.p(this).getBoolean("running",false))return;JSONArray a=Store.rules(this);for(int j=0;j<a.length();j++){JSONObject r=a.optJSONObject(j);if(r==null||!r.optBoolean("enabled")||!type.equals(r.optString("trigger")))continue;String m=r.optString("match");if(type.startsWith("Bluetooth")&&(m.isEmpty()||(!m.equalsIgnoreCase(value)&&!m.equalsIgnoreCase(name))))continue;if(type.equals("Daily time")&&!m.equals(value))continue;run(r);}}
+ void run(JSONObject r){if(!busy.add(r.optString("id")))return;Store.log(this,"Started: "+r.optString("name"));step(r,0);}
+ void step(JSONObject r,int index){JSONArray a=r.optJSONArray("actions");if(a==null||index>=a.length()){busy.remove(r.optString("id"));Store.log(this,"Finished: "+r.optString("name"));return;}JSONObject o=a.optJSONObject(index);if(o==null){step(r,index+1);return;}String k=o.optString("kind"),v=o.optString("value");long delay=300;
+ try{switch(k){case "Delay":delay=1000L*Math.max(0,Math.min(600,Integer.parseInt(v)));break;
+ case "Speak":if(!ready&&index==0){h.postDelayed(()->speakThen(r,index,v),1500);return;}delay=speak(v);break;
+ case "Media volume":AudioManager am=getSystemService(AudioManager.class);am.setStreamVolume(AudioManager.STREAM_MUSIC,Math.round(am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)*Math.max(0,Math.min(100,Integer.parseInt(v)))/100f),0);break;
+ case "Open Spotify":launchPackage("com.spotify.music");break;case "Open app":launchPackage(v);break;
+ case "Play Spotify":case "Pause Spotify":case "Next track":case "Previous track":if(!MediaAccess.control(k)){Store.log(this,k+": Spotify session unavailable");notice("Media control unavailable","Open Spotify and enable media access.",new Intent(this,MainActivity.class));}break;
+ case "Navigate":launch(new Intent(Intent.ACTION_VIEW,Uri.parse("geo:0,0?q="+Uri.encode(v))),"Navigation");break;
+ case "Notify":notice("AutoSmart",v,new Intent(this,MainActivity.class));break;
+ default:Store.log(this,"Unknown action "+k);
+ }}catch(Exception e){Store.log(this,k+" failed: "+e.getMessage());}h.postDelayed(()->step(r,index+1),delay);}
+ long speak(String v){if(!ready||tts==null){Store.log(this,"Speech not ready");return 500;}if(tts.speak(v,TextToSpeech.QUEUE_ADD,null,UUID.randomUUID().toString())==TextToSpeech.ERROR)Store.log(this,"Speech failed");return Math.min(20000,Math.max(2000,v.length()*90L));}
+ void speakThen(JSONObject r,int i,String v){long d=speak(v);h.postDelayed(()->step(r,i+1),d);}
+ void launchPackage(String pkg){Intent i=getPackageManager().getLaunchIntentForPackage(pkg);if(i==null){Store.log(this,"Missing app: "+pkg);return;}launch(i,pkg.equals("com.spotify.music")?"Spotify":pkg);}
+ void launch(Intent i,String name){i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);notice("Open "+name,"Tap when parked if automatic launch is blocked.",i);try{startActivity(i);}catch(Exception e){Store.log(this,name+": launch needs user interaction");}}
+ void notice(String title,String body,Intent i){int id=++notificationId;getSystemService(NotificationManager.class).notify(id,new Notification.Builder(this,"actions").setSmallIcon(R.drawable.ic_app).setContentTitle(title).setContentText(body).setContentIntent(pi(i,id)).setAutoCancel(true).build());}
+ public void onDestroy(){h.removeCallbacksAndMessages(null);if(events!=null)unregisterReceiver(events);if(tts!=null)tts.shutdown();super.onDestroy();}
+}
